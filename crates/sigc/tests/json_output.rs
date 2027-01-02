@@ -1,4 +1,4 @@
-//! Integration tests for the global `--json` flag (`compile` and `run`, Part 1 of #80).
+//! Integration tests for the global `--json` flag (`compile`, `run`, `explain`, `diff`, `cache stats`, `fetch`, #80).
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
@@ -248,5 +248,174 @@ fn run_json_bad_output_extension_emits_error_envelope() {
     assert_eq!(doc["schema"], "sigc.run/1");
     assert_eq!(doc["ok"], false);
     assert!(doc["error"].as_str().is_some_and(|s| s.contains("txt")));
+    assert!(doc["diagnostics"].is_array());
+}
+
+#[test]
+fn explain_json_emits_ir_nodes_and_peek() {
+    let dir = scratch_dir("explain-ok");
+    let sig = quickstart_lf(&dir);
+    let out = sigc(&dir)
+        .arg("--json")
+        .arg("explain")
+        .arg(&sig)
+        .output()
+        .expect("run sigc");
+    assert!(
+        out.status.success(),
+        "stdout={}\nstderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let doc = parse_stdout_json(&out);
+    assert_eq!(doc["schema"], "sigc.explain/1");
+    assert_eq!(doc["ok"], true);
+    let nodes = doc["nodes"].as_array().expect("nodes array");
+    assert!(!nodes.is_empty());
+    assert_eq!(doc["nodes_count"].as_u64().unwrap() as usize, nodes.len());
+    assert!(doc["outputs"].as_array().is_some_and(|a| !a.is_empty()));
+    let n0 = &nodes[0];
+    assert!(n0["id"].is_u64());
+    assert!(n0["operator"].is_string());
+    assert!(n0["inputs"].is_array());
+    assert!(n0["dtype"].is_string());
+    assert!(n0["peek"].is_i64());
+}
+
+#[test]
+fn explain_json_error_emits_envelope_and_diagnostics() {
+    let dir = scratch_dir("explain-err");
+    let bad = dir.join("bad.sig");
+    std::fs::write(
+        &bad,
+        "data:\n  prices: load parquet from \"x.parquet\"\nsignal s:\n  emit lag(prices, -1)\n",
+    )
+    .unwrap();
+    let out = sigc(&dir)
+        .arg("--json")
+        .arg("explain")
+        .arg(&bad)
+        .output()
+        .expect("run sigc");
+    assert!(!out.status.success(), "expected non-zero exit");
+    let doc = parse_stdout_json(&out);
+    assert_eq!(doc["schema"], "sigc.explain/1");
+    assert_eq!(doc["ok"], false);
+    assert!(doc["diagnostics"].as_array().is_some_and(|d| !d.is_empty()));
+}
+
+#[test]
+fn diff_json_reports_and_invalid_json_error() {
+    let dir = scratch_dir("diff-json");
+    let a = dir.join("a.json");
+    let b = dir.join("b.json");
+    std::fs::write(
+        &a,
+        r#"{"metrics":{"total_return":0.10,"annualized_return":0.12,"sharpe_ratio":1.0,"max_drawdown":0.08,"turnover":0.5}}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        &b,
+        r#"{"metrics":{"total_return":0.15,"annualized_return":0.18,"sharpe_ratio":1.4,"max_drawdown":0.06,"turnover":0.4}}"#,
+    )
+    .unwrap();
+    let out = sigc(&dir)
+        .arg("--json")
+        .arg("diff")
+        .arg(&a)
+        .arg(&b)
+        .output()
+        .expect("run sigc");
+    assert!(
+        out.status.success(),
+        "stdout={}\nstderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let doc = parse_stdout_json(&out);
+    assert_eq!(doc["schema"], "sigc.diff/1");
+    assert_eq!(doc["ok"], true);
+    assert_eq!(doc["mode"], "json_reports");
+    let sr = &doc["metrics"]["sharpe_ratio"];
+    assert!((sr["a"].as_f64().unwrap() - 1.0).abs() < 1e-9);
+    assert!((sr["b"].as_f64().unwrap() - 1.4).abs() < 1e-9);
+    assert!((sr["delta"].as_f64().unwrap() - 0.4).abs() < 1e-9);
+
+    let broken = dir.join("broken.json");
+    std::fs::write(&broken, "{not json").unwrap();
+    let bad_out = sigc(&dir)
+        .arg("--json")
+        .arg("diff")
+        .arg(&a)
+        .arg(&broken)
+        .output()
+        .expect("run sigc");
+    assert!(!bad_out.status.success());
+    let bad_doc = parse_stdout_json(&bad_out);
+    assert_eq!(bad_doc["schema"], "sigc.diff/1");
+    assert_eq!(bad_doc["ok"], false);
+    assert!(bad_doc["error"]
+        .as_str()
+        .is_some_and(|s| s.contains("Invalid JSON")));
+}
+
+#[test]
+fn diff_json_strategies_mode() {
+    let dir = scratch_dir("diff-sig");
+    let sig = quickstart_lf(&dir);
+    let out = sigc(&dir)
+        .arg("--json")
+        .arg("diff")
+        .arg(&sig)
+        .arg(&sig)
+        .output()
+        .expect("run sigc");
+    assert!(
+        out.status.success(),
+        "stdout={}\nstderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let doc = parse_stdout_json(&out);
+    assert_eq!(doc["schema"], "sigc.diff/1");
+    assert_eq!(doc["ok"], true);
+    assert_eq!(doc["mode"], "strategies");
+    assert!((doc["metrics"]["total_return"]["delta"].as_f64().unwrap()).abs() < 1e-9);
+}
+
+#[test]
+fn cache_stats_json_reports_location_and_entries() {
+    let dir = scratch_dir("cache-stats");
+    let out = sigc(&dir)
+        .args(["--json", "cache", "stats"])
+        .output()
+        .expect("run sigc");
+    assert!(
+        out.status.success(),
+        "stdout={}\nstderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let doc = parse_stdout_json(&out);
+    assert_eq!(doc["schema"], "sigc.cache.stats/1");
+    assert_eq!(doc["ok"], true);
+    assert!(doc["location"].as_str().is_some_and(|s| !s.is_empty()));
+    assert!(doc["entries"].is_u64());
+}
+
+#[test]
+fn fetch_json_empty_symbols_emits_error_envelope() {
+    let dir = scratch_dir("fetch-empty");
+    let out = sigc(&dir)
+        .args(["--json", "fetch", "--symbols", " , "])
+        .output()
+        .expect("run sigc");
+    assert!(!out.status.success(), "expected non-zero exit");
+    let doc = parse_stdout_json(&out);
+    assert_eq!(doc["schema"], "sigc.fetch/1");
+    assert_eq!(doc["ok"], false);
+    assert!(doc["error"]
+        .as_str()
+        .is_some_and(|s| s.contains("no symbols")));
     assert!(doc["diagnostics"].is_array());
 }

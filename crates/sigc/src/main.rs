@@ -573,7 +573,14 @@ fn main() -> Result<()> {
     if json_mode
         && !matches!(
             cli.command,
-            Some(Commands::Compile { .. }) | Some(Commands::Run { .. })
+            Some(Commands::Compile { .. })
+                | Some(Commands::Run { .. })
+                | Some(Commands::Explain { .. })
+                | Some(Commands::Diff { .. })
+                | Some(Commands::Fetch { .. })
+                | Some(Commands::Cache {
+                    action: CacheAction::Stats
+                })
         )
     {
         emit_json_error(
@@ -1134,27 +1141,45 @@ fn main() -> Result<()> {
                 .filter(|s| !s.is_empty())
                 .collect();
             if syms.is_empty() {
-                print_error("no symbols provided (use --symbols \"AAPL,MSFT\")");
+                let msg = "no symbols provided (use --symbols \"AAPL,MSFT\")";
+                if json_mode {
+                    emit_json_error("fetch", msg, vec![]);
+                }
+                print_error(msg);
                 std::process::exit(1);
             }
-            print_info(&format!(
-                "Fetching {} symbol(s) from {} ({}..{})",
-                syms.len(),
-                source,
-                start,
-                end
-            ));
+            if !json_mode {
+                print_info(&format!(
+                    "Fetching {} symbol(s) from {} ({}..{})",
+                    syms.len(),
+                    source,
+                    start,
+                    end
+                ));
+            }
             let fetched = match source.as_str() {
                 "stooq" => {
                     let key = match apikey {
                         Some(k) => Some(k),
-                        None => {
-                            sig_runtime::secret_from_env("STOOQ_APIKEY", &sig_runtime::process_env)?
-                                .map(|s| s.value.expose().to_string())
-                        }
+                        None => match sig_runtime::secret_from_env(
+                            "STOOQ_APIKEY",
+                            &sig_runtime::process_env,
+                        ) {
+                            Ok(opt) => opt.map(|s| s.value.expose().to_string()),
+                            Err(e) if json_mode => emit_json_error("fetch", e.to_string(), vec![]),
+                            Err(e) => return Err(e.into()),
+                        },
                     };
                     if key.is_none() {
-                        print_warning("Stooq requires an API key; set --apikey or STOOQ_APIKEY");
+                        if json_mode {
+                            tracing::warn!(
+                                "Stooq requires an API key; set --apikey or STOOQ_APIKEY"
+                            );
+                        } else {
+                            print_warning(
+                                "Stooq requires an API key; set --apikey or STOOQ_APIKEY",
+                            );
+                        }
                     }
                     sig_runtime::fetch_stooq_panel(&syms, &start, &end, key.as_deref())
                 }
@@ -1163,7 +1188,11 @@ fn main() -> Result<()> {
             let mut df = match fetched {
                 Ok(df) => df,
                 Err(e) => {
-                    print_error(&format!("Fetch failed: {}", e));
+                    let msg = format!("Fetch failed: {}", e);
+                    if json_mode {
+                        emit_json_error("fetch", msg, vec![]);
+                    }
+                    print_error(&msg);
                     std::process::exit(1);
                 }
             };
@@ -1173,14 +1202,35 @@ fn main() -> Result<()> {
                 }
             }
             match sig_runtime::write_parquet(&mut df, &out.to_string_lossy()) {
-                Ok(()) => print_success(&format!(
-                    "Wrote {} rows x {} columns to {}",
-                    df.height(),
-                    df.width(),
-                    out.display()
-                )),
+                Ok(()) => {
+                    if json_mode {
+                        let doc = serde_json::json!({
+                            "schema": "sigc.fetch/1",
+                            "ok": true,
+                            "source": source,
+                            "symbols": syms,
+                            "start": start,
+                            "end": end,
+                            "out": out.display().to_string(),
+                            "rows": df.height(),
+                            "columns": df.width(),
+                        });
+                        emit_json(&doc);
+                    } else {
+                        print_success(&format!(
+                            "Wrote {} rows x {} columns to {}",
+                            df.height(),
+                            df.width(),
+                            out.display()
+                        ));
+                    }
+                }
                 Err(e) => {
-                    print_error(&format!("Write failed: {}", e));
+                    let msg = format!("Write failed: {}", e);
+                    if json_mode {
+                        emit_json_error("fetch", msg, vec![]);
+                    }
+                    print_error(&msg);
                     std::process::exit(1);
                 }
             }
@@ -1219,34 +1269,80 @@ fn main() -> Result<()> {
 
         Some(Commands::Explain { input }) => {
             tracing::info!("Explaining: {}", input.display());
-            let source = std::fs::read_to_string(&input)?;
+            let source = match std::fs::read_to_string(&input) {
+                Ok(s) => s,
+                Err(e) if json_mode => emit_json_error(
+                    "explain",
+                    format!("Failed to read file '{}': {}", input.display(), e),
+                    vec![],
+                ),
+                Err(e) => return Err(e.into()),
+            };
             let compiler = sig_compiler::Compiler::new();
-            let ir = compiler.compile(&source)?;
+            let ir = match compiler.compile(&source) {
+                Ok(ir) => ir,
+                Err(e) => {
+                    let rendered = e.to_string();
+                    if json_mode {
+                        emit_json_error(
+                            "explain",
+                            format!("Compilation failed:\n{rendered}"),
+                            sig_runtime::json_out::parse_diagnostics(&rendered),
+                        );
+                    }
+                    return Err(e.into());
+                }
+            };
 
-            println!();
-            println!("=== IR Explanation ===");
-            println!("Source: {}", input.display());
-            println!("Nodes:  {}", ir.nodes.len());
-            println!("Outputs: {}", ir.outputs.len());
-            println!();
-
-            println!("Node Graph:");
-            for node in &ir.nodes {
-                let inputs_str = node
-                    .inputs
+            if json_mode {
+                let nodes: Vec<serde_json::Value> = ir
+                    .nodes
                     .iter()
-                    .map(|i| format!("#{}", i))
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                println!(
-                    "  #{}: {:?} [{}] -> {:?}",
-                    node.id, node.operator, inputs_str, node.type_info.dtype
-                );
-            }
+                    .map(|node| {
+                        serde_json::json!({
+                            "id": node.id,
+                            "operator": format!("{:?}", node.operator),
+                            "inputs": node.inputs,
+                            "dtype": format!("{:?}", node.type_info.dtype),
+                            "peek": node.type_info.temporal.peek,
+                        })
+                    })
+                    .collect();
+                let doc = serde_json::json!({
+                    "schema": "sigc.explain/1",
+                    "ok": true,
+                    "file": input.display().to_string(),
+                    "nodes_count": ir.nodes.len(),
+                    "outputs": ir.outputs,
+                    "nodes": nodes,
+                });
+                emit_json(&doc);
+            } else {
+                println!();
+                println!("=== IR Explanation ===");
+                println!("Source: {}", input.display());
+                println!("Nodes:  {}", ir.nodes.len());
+                println!("Outputs: {}", ir.outputs.len());
+                println!();
 
-            println!();
-            println!("Outputs: {:?}", ir.outputs);
-            println!();
+                println!("Node Graph:");
+                for node in &ir.nodes {
+                    let inputs_str = node
+                        .inputs
+                        .iter()
+                        .map(|i| format!("#{}", i))
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    println!(
+                        "  #{}: {:?} [{}] -> {:?}",
+                        node.id, node.operator, inputs_str, node.type_info.dtype
+                    );
+                }
+
+                println!();
+                println!("Outputs: {:?}", ir.outputs);
+                println!();
+            }
         }
 
         Some(Commands::Diff { a, b }) => {
@@ -1255,13 +1351,50 @@ fn main() -> Result<()> {
             // Check if inputs are JSON reports or .sig files
             let ext_a = a.extension().and_then(|s| s.to_str()).unwrap_or("");
             let ext_b = b.extension().and_then(|s| s.to_str()).unwrap_or("");
+            let diff_mode = if ext_a == "json" && ext_b == "json" {
+                "json_reports"
+            } else {
+                "strategies"
+            };
 
             let (metrics_a, metrics_b) = if ext_a == "json" && ext_b == "json" {
                 // Load from JSON reports
-                let json_a: serde_json::Value =
-                    serde_json::from_str(&std::fs::read_to_string(&a)?)?;
-                let json_b: serde_json::Value =
-                    serde_json::from_str(&std::fs::read_to_string(&b)?)?;
+                let raw_a = match std::fs::read_to_string(&a) {
+                    Ok(s) => s,
+                    Err(e) if json_mode => emit_json_error(
+                        "diff",
+                        format!("Failed to read file '{}': {}", a.display(), e),
+                        vec![],
+                    ),
+                    Err(e) => return Err(e.into()),
+                };
+                let raw_b = match std::fs::read_to_string(&b) {
+                    Ok(s) => s,
+                    Err(e) if json_mode => emit_json_error(
+                        "diff",
+                        format!("Failed to read file '{}': {}", b.display(), e),
+                        vec![],
+                    ),
+                    Err(e) => return Err(e.into()),
+                };
+                let json_a: serde_json::Value = match serde_json::from_str(&raw_a) {
+                    Ok(v) => v,
+                    Err(e) if json_mode => emit_json_error(
+                        "diff",
+                        format!("Invalid JSON in '{}': {}", a.display(), e),
+                        vec![],
+                    ),
+                    Err(e) => return Err(e.into()),
+                };
+                let json_b: serde_json::Value = match serde_json::from_str(&raw_b) {
+                    Ok(v) => v,
+                    Err(e) if json_mode => emit_json_error(
+                        "diff",
+                        format!("Invalid JSON in '{}': {}", b.display(), e),
+                        vec![],
+                    ),
+                    Err(e) => return Err(e.into()),
+                };
 
                 let m_a = (
                     json_a["metrics"]["total_return"].as_f64().unwrap_or(0.0),
@@ -1287,13 +1420,35 @@ fn main() -> Result<()> {
                 let compiler = sig_compiler::Compiler::new();
                 let mut runtime = sig_runtime::Runtime::new();
 
-                let source_a = std::fs::read_to_string(&a)?;
-                let ir_a = compiler.compile(&source_a)?;
-                let report_a = runtime.run_ir(&ir_a)?;
+                let run_one = |path: &PathBuf, runtime: &mut sig_runtime::Runtime| {
+                    let source = std::fs::read_to_string(path).map_err(|e| {
+                        (
+                            format!("Failed to read file '{}': {}", path.display(), e),
+                            vec![],
+                        )
+                    })?;
+                    let ir = compiler.compile(&source).map_err(|e| {
+                        let rendered = e.to_string();
+                        (
+                            format!("Compilation failed:\n{rendered}"),
+                            sig_runtime::json_out::parse_diagnostics(&rendered),
+                        )
+                    })?;
+                    runtime
+                        .run_ir(&ir)
+                        .map_err(|e| (format!("Execution failed: {e}"), vec![]))
+                };
 
-                let source_b = std::fs::read_to_string(&b)?;
-                let ir_b = compiler.compile(&source_b)?;
-                let report_b = runtime.run_ir(&ir_b)?;
+                let report_a = match run_one(&a, &mut runtime) {
+                    Ok(r) => r,
+                    Err((msg, diags)) if json_mode => emit_json_error("diff", msg, diags),
+                    Err((msg, _)) => return Err(anyhow::anyhow!(msg)),
+                };
+                let report_b = match run_one(&b, &mut runtime) {
+                    Ok(r) => r,
+                    Err((msg, diags)) if json_mode => emit_json_error("diff", msg, diags),
+                    Err((msg, _)) => return Err(anyhow::anyhow!(msg)),
+                };
 
                 let m_a = (
                     report_a.metrics.total_return,
@@ -1312,46 +1467,71 @@ fn main() -> Result<()> {
                 (m_a, m_b)
             };
 
-            // Display comparison
-            println!();
-            println!("=== Backtest Comparison ===");
-            println!("A: {}", a.display());
-            println!("B: {}", b.display());
-            println!();
-            println!("{:<20} {:>12} {:>12} {:>12}", "Metric", "A", "B", "Delta");
-            println!("{}", "-".repeat(58));
-
-            let metrics = [
-                (
-                    "Total Return",
-                    metrics_a.0 * 100.0,
-                    metrics_b.0 * 100.0,
-                    "%",
-                ),
-                ("Ann. Return", metrics_a.1 * 100.0, metrics_b.1 * 100.0, "%"),
-                ("Sharpe Ratio", metrics_a.2, metrics_b.2, ""),
-                (
-                    "Max Drawdown",
-                    metrics_a.3 * 100.0,
-                    metrics_b.3 * 100.0,
-                    "%",
-                ),
-                ("Turnover", metrics_a.4 * 100.0, metrics_b.4 * 100.0, "%"),
-            ];
-
-            for (name, val_a, val_b, suffix) in metrics {
-                let delta = val_b - val_a;
-                let delta_str = if delta >= 0.0 {
-                    format!("+{:.2}{}", delta, suffix)
-                } else {
-                    format!("{:.2}{}", delta, suffix)
+            if json_mode {
+                let entry = |va: f64, vb: f64| {
+                    serde_json::json!({
+                        "a": va,
+                        "b": vb,
+                        "delta": vb - va,
+                    })
                 };
-                println!(
-                    "{:<20} {:>10.2}{} {:>10.2}{} {:>12}",
-                    name, val_a, suffix, val_b, suffix, delta_str
-                );
+                let doc = serde_json::json!({
+                    "schema": "sigc.diff/1",
+                    "ok": true,
+                    "a": a.display().to_string(),
+                    "b": b.display().to_string(),
+                    "mode": diff_mode,
+                    "metrics": {
+                        "total_return": entry(metrics_a.0, metrics_b.0),
+                        "annualized_return": entry(metrics_a.1, metrics_b.1),
+                        "sharpe_ratio": entry(metrics_a.2, metrics_b.2),
+                        "max_drawdown": entry(metrics_a.3, metrics_b.3),
+                        "turnover": entry(metrics_a.4, metrics_b.4),
+                    },
+                });
+                emit_json(&doc);
+            } else {
+                // Display comparison
+                println!();
+                println!("=== Backtest Comparison ===");
+                println!("A: {}", a.display());
+                println!("B: {}", b.display());
+                println!();
+                println!("{:<20} {:>12} {:>12} {:>12}", "Metric", "A", "B", "Delta");
+                println!("{}", "-".repeat(58));
+
+                let metrics = [
+                    (
+                        "Total Return",
+                        metrics_a.0 * 100.0,
+                        metrics_b.0 * 100.0,
+                        "%",
+                    ),
+                    ("Ann. Return", metrics_a.1 * 100.0, metrics_b.1 * 100.0, "%"),
+                    ("Sharpe Ratio", metrics_a.2, metrics_b.2, ""),
+                    (
+                        "Max Drawdown",
+                        metrics_a.3 * 100.0,
+                        metrics_b.3 * 100.0,
+                        "%",
+                    ),
+                    ("Turnover", metrics_a.4 * 100.0, metrics_b.4 * 100.0, "%"),
+                ];
+
+                for (name, val_a, val_b, suffix) in metrics {
+                    let delta = val_b - val_a;
+                    let delta_str = if delta >= 0.0 {
+                        format!("+{:.2}{}", delta, suffix)
+                    } else {
+                        format!("{:.2}{}", delta, suffix)
+                    };
+                    println!(
+                        "{:<20} {:>10.2}{} {:>10.2}{} {:>12}",
+                        name, val_a, suffix, val_b, suffix, delta_str
+                    );
+                }
+                println!();
             }
-            println!();
         }
 
         Some(Commands::Cache { action }) => match action {
@@ -1359,9 +1539,19 @@ fn main() -> Result<()> {
                 let size = std::fs::read_dir(&cache_dir)
                     .map(|entries| entries.count())
                     .unwrap_or(0);
-                println!("Cache Statistics:");
-                println!("  Location: {}", cache_dir.display());
-                println!("  Entries:  {}", size);
+                if json_mode {
+                    let doc = serde_json::json!({
+                        "schema": "sigc.cache.stats/1",
+                        "ok": true,
+                        "location": cache_dir.display().to_string(),
+                        "entries": size,
+                    });
+                    emit_json(&doc);
+                } else {
+                    println!("Cache Statistics:");
+                    println!("  Location: {}", cache_dir.display());
+                    println!("  Entries:  {}", size);
+                }
             }
             CacheAction::Verify => {
                 println!("Cache verification: OK");

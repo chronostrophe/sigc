@@ -142,7 +142,107 @@ Shares field names and nested structs (`dataset`, `metrics`, `rigor`,
 When `--output` or `--weights-out` is combined with `--json`, the files are
 still written on disk and stdout contains only the single JSON document.
 
-## Coming next (Part 2 of #80)
+## `sigc explain --json` (`sigc.explain/1`)
 
-Schemas for `explain`, `diff`, `cache stats`, and `fetch` will be documented
-here in the follow-up PR for #80.
+```json
+{
+  "schema": "sigc.explain/1",
+  "ok": true,
+  "file": "examples/quickstart.sig",
+  "nodes_count": 12,
+  "outputs": [11],
+  "nodes": [
+    {
+      "id": 0,
+      "operator": "Const { value: 10.0 }",
+      "inputs": [],
+      "dtype": "Float64",
+      "peek": 0
+    }
+  ]
+}
+```
+
+| Field | Type | Description |
+|-------|------|-------------|
+| `schema` | `string` | Always `"sigc.explain/1"`. |
+| `ok` | `bool` | `true` on success. |
+| `file` | `string` | Path passed to `explain`. |
+| `nodes_count` | `number` | Number of nodes in the compiled IR. |
+| `outputs` | `number[]` | Output node IDs. |
+| `nodes` | `object[]` | Ordered IR nodes with `id`, `operator` (debug string), `inputs` (node IDs), `dtype`, and `peek` (look-ahead horizon in bars; `<= 0` is point-in-time safe). |
+
+## `sigc diff --json` (`sigc.diff/1`)
+
+Compares two JSON report files (`mode: "json_reports"`) or two `.sig`
+strategies (`mode: "strategies"`). Metric values are raw fractions (matching
+`sigc run --json` and `-o report.json`), not percentages.
+
+```json
+{
+  "schema": "sigc.diff/1",
+  "ok": true,
+  "a": "run_a.json",
+  "b": "run_b.json",
+  "mode": "json_reports",
+  "metrics": {
+    "total_return": { "a": 0.12, "b": 0.18, "delta": 0.06 },
+    "annualized_return": { "a": 0.15, "b": 0.22, "delta": 0.07 },
+    "sharpe_ratio": { "a": 1.1, "b": 1.4, "delta": 0.3 },
+    "max_drawdown": { "a": 0.08, "b": 0.06, "delta": -0.02 },
+    "turnover": { "a": 0.4, "b": 0.35, "delta": -0.05 }
+  }
+}
+```
+
+| Field | Type | Description |
+|-------|------|-------------|
+| `schema` | `string` | Always `"sigc.diff/1"`. |
+| `ok` | `bool` | `true` on success. |
+| `a`, `b` | `string` | Input paths compared. |
+| `mode` | `string` | `"json_reports"` when both inputs end in `.json`, otherwise `"strategies"`. |
+| `metrics` | `object` | `{ a, b, delta }` (`b - a`) for `total_return`, `annualized_return`, `sharpe_ratio`, `max_drawdown`, and `turnover`. |
+
+## `sigc cache stats --json` (`sigc.cache.stats/1`)
+
+```json
+{
+  "schema": "sigc.cache.stats/1",
+  "ok": true,
+  "location": "/path/to/cache",
+  "entries": 4
+}
+```
+
+| Field | Type | Description |
+|-------|------|-------------|
+| `schema` | `string` | Always `"sigc.cache.stats/1"`. |
+| `ok` | `bool` | `true` on success. |
+| `location` | `string` | Resolved cache directory path. |
+| `entries` | `number` | Number of entries in the cache directory. |
+
+## `sigc fetch --json` (`sigc.fetch/1`)
+
+```json
+{
+  "schema": "sigc.fetch/1",
+  "ok": true,
+  "source": "yahoo",
+  "symbols": ["AAPL", "MSFT"],
+  "start": "20150101",
+  "end": "20241231",
+  "out": "data/prices.parquet",
+  "rows": 2516,
+  "columns": 3
+}
+```
+
+| Field | Type | Description |
+|-------|------|-------------|
+| `schema` | `string` | Always `"sigc.fetch/1"`. |
+| `ok` | `bool` | `true` on success. |
+| `source` | `string` | Data provider (`"yahoo"` or `"stooq"`). |
+| `symbols` | `string[]` | Parsed symbol list requested. |
+| `start`, `end` | `string` | Requested `YYYYMMDD` range. |
+| `out` | `string` | Output parquet path written. |
+| `rows`, `columns` | `number` | Dimensions of the written price panel. |
